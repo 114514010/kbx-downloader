@@ -1,0 +1,317 @@
+package main
+
+// 本端的应用清单与 GitHub 自动更新。
+//
+// 设计原则：
+//   - 每个端只列自己平台的产物，绝不把别端的包挂进来
+//   - 启动时问一次 GitHub；查不到正式 release 就回退到最新 commit，如实相告
+//   - 匿名访问 GitHub API 有速率限制，所以结果缓存 30 分钟
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+)
+
+const platformName = "linux"
+
+type appDef struct {
+	ID   string
+	Name string
+	Repo string
+	Exts []string
+}
+
+// Linux 端清单：只认 Linux 能装的东西。
+var appList = []appDef{
+	{ID: "screen-translate-linux", Name: "识屏翻译", Repo: "114514010/screen-translate-linux",
+		Exts: []string{".tar.gz", ".tgz", ".zip", ".appimage", ".deb", ".rpm"}},
+	{ID: "neiwang-ssh", Name: "内网 SSH 发布", Repo: "114514010/neiwang-ssh",
+		Exts: []string{".tar.gz", ".tgz", ".deb", ".rpm"}},
+	{ID: "remote-cmd", Name: "远程命令通道", Repo: "114514010/remote-cmd",
+		Exts: []string{".tar.gz", ".tgz", ".zip"}},
+}
+
+type updateInfo struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Repo       string `json:"repo"`
+	Current    string `json:"current"`
+	Latest     string `json:"latest"`
+	State      string `json:"state"` // update / uptodate / norelease / noasset / error
+	Message    string `json:"message"`
+	AssetName  string `json:"assetName"`
+	AssetURL   string `json:"assetUrl"`
+	ReleaseURL string `json:"releaseUrl"`
+}
+
+type ghAsset struct {
+	Name string `json:"name"`
+	URL  string `json:"browser_download_url"`
+	Size int64  `json:"size"`
+}
+
+var ghClient = &http.Client{Timeout: 20 * time.Second}
+
+var noRedirect = &http.Client{
+	Timeout: 20 * time.Second,
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
+func ghFetch(url string) (string, error) {
+	req, _ := http.NewRequest("GET", url, nil)
+	req.Header.Set("User-Agent", "kbx-launcher/"+engineVersion)
+	resp, err := ghClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	return string(b), err
+}
+
+var assetHref = regexp.MustCompile(`href="(/[^"]+/releases/download/[^"]+)"`)
+
+// latestRelease 不打 api.github.com（匿名额度太容易耗尽），
+// 走 releases/latest 的重定向拿 tag，再抓 expanded_assets 里的资产链接。
+func latestRelease(repo string) (tag, releaseURL string, assets []ghAsset, err error) {
+	req, _ := http.NewRequest("GET", "https://github.com/"+repo+"/releases/latest", nil)
+	req.Header.Set("User-Agent", "kbx-launcher/"+engineVersion)
+	resp, err := noRedirect.Do(req)
+	if err != nil {
+		return "", "", nil, err
+	}
+	defer resp.Body.Close()
+
+	loc := resp.Header.Get("Location")
+	idx := strings.Index(loc, "/releases/tag/")
+	if idx < 0 {
+		return "", "", nil, nil // 没有正式发布
+	}
+	tag = loc[idx+len("/releases/tag/"):]
+	if i := strings.IndexAny(tag, "?#"); i >= 0 {
+		tag = tag[:i]
+	}
+	if un, e := url.PathUnescape(tag); e == nil {
+		tag = un
+	}
+	releaseURL = "https://github.com/" + repo + "/releases/tag/" + url.PathEscape(tag)
+
+	page, err := ghFetch("https://github.com/" + repo + "/releases/expanded_assets/" + url.PathEscape(tag))
+	if err != nil {
+		return tag, releaseURL, nil, nil // 资产抓不到不算失败，只是没包
+	}
+	seen := map[string]bool{}
+	for _, m := range assetHref.FindAllStringSubmatch(page, -1) {
+		full := "https://github.com" + m[1]
+		name := path.Base(m[1])
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		assets = append(assets, ghAsset{Name: name, URL: full})
+	}
+	return tag, releaseURL, assets, nil
+}
+
+var commitID = regexp.MustCompile(`Grit::Commit/([0-9a-f]{7,40})`)
+
+func latestCommit(repo string) string {
+	b, err := ghFetch("https://github.com/" + repo + "/commits.atom")
+	if err != nil {
+		return ""
+	}
+	if m := commitID.FindStringSubmatch(b); len(m) == 2 {
+		return m[1]
+	}
+	return ""
+}
+
+// ---------- 已安装版本 ----------
+
+func installedPath() string { return filepath.Join(dataDir, "installed.json") }
+
+func loadInstalled() map[string]string {
+	m := map[string]string{}
+	b, err := os.ReadFile(installedPath())
+	if err == nil {
+		_ = json.Unmarshal(b, &m)
+	}
+	return m
+}
+
+func markInstalled(id, version string) {
+	m := loadInstalled()
+	m[id] = version
+	b, _ := json.MarshalIndent(m, "", "  ")
+	_ = os.WriteFile(installedPath(), b, 0o644)
+}
+
+// ---------- 检查 ----------
+
+func normVer(v string) string {
+	v = strings.TrimSpace(strings.ToLower(v))
+	v = strings.TrimPrefix(v, "v")
+	return v
+}
+
+func pickAsset(assets []ghAsset, exts []string) *ghAsset {
+	best := -1
+	var pick *ghAsset
+	for i := range assets {
+		low := strings.ToLower(assets[i].Name)
+		okExt := false
+		for _, e := range exts {
+			if strings.HasSuffix(low, e) {
+				okExt = true
+				break
+			}
+		}
+		if !okExt {
+			continue
+		}
+		// 别端的产物一律不碰
+		if strings.Contains(low, "windows") || strings.Contains(low, "win64") ||
+			strings.Contains(low, "android") || strings.HasSuffix(low, ".apk") ||
+			strings.Contains(low, "darwin") || strings.HasSuffix(low, ".dmg") {
+			continue
+		}
+		score := 0
+		if strings.Contains(low, platformName) {
+			score += 2
+		}
+		if strings.Contains(low, "amd64") || strings.Contains(low, "x86_64") || strings.Contains(low, "x64") {
+			score += 2
+		}
+		// 明确是别的架构就压下去
+		if strings.Contains(low, "arm64") || strings.Contains(low, "aarch64") ||
+			strings.Contains(low, "386") || strings.Contains(low, "armv7") {
+			score -= 3
+		}
+		if score > best {
+			best = score
+			pick = &assets[i]
+		}
+	}
+	return pick
+}
+
+func checkOne(app appDef, installed map[string]string) updateInfo {
+	info := updateInfo{ID: app.ID, Name: app.Name, Repo: app.Repo, Current: installed[app.ID]}
+
+	tag, relURL, assets, err := latestRelease(app.Repo)
+	if err != nil {
+		info.State = "error"
+		info.Message = err.Error()
+		return info
+	}
+	if tag == "" {
+		info.State = "norelease"
+		if sha := latestCommit(app.Repo); sha != "" {
+			if len(sha) > 7 {
+				sha = sha[:7]
+			}
+			info.Latest = sha
+			info.Message = "仓库有新提交（" + sha + "），但还没有发布安装包"
+		} else {
+			info.Message = "仓库还没有发布任何安装包"
+		}
+		return info
+	}
+
+	info.Latest = tag
+	info.ReleaseURL = relURL
+	asset := pickAsset(assets, app.Exts)
+	if asset == nil {
+		info.State = "noasset"
+		info.Message = "已发布 " + tag + "，但这个版本里没有 " + platformName + " 端的安装包"
+		return info
+	}
+	info.AssetName = asset.Name
+	info.AssetURL = asset.URL
+
+	if info.Current != "" && normVer(info.Current) == normVer(tag) {
+		info.State = "uptodate"
+		info.Message = "已是最新（" + tag + "）"
+		return info
+	}
+	info.State = "update"
+	if info.Current == "" {
+		info.Message = "可安装 " + tag
+	} else {
+		info.Message = info.Current + " → " + tag
+	}
+	return info
+}
+
+var (
+	updMu     sync.Mutex
+	updCache  []updateInfo
+	updCached time.Time
+)
+
+// checkUpdates 并发查清单里的每个应用；结果缓存 30 分钟。
+func checkUpdates(force bool) []updateInfo {
+	updMu.Lock()
+	defer updMu.Unlock()
+	if !force && time.Since(updCached) < 30*time.Minute && updCache != nil {
+		return updCache
+	}
+
+	installed := loadInstalled()
+	out := make([]updateInfo, len(appList))
+	var wg sync.WaitGroup
+	for i, app := range appList {
+		wg.Add(1)
+		go func(i int, app appDef) {
+			defer wg.Done()
+			out[i] = checkOne(app, installed)
+		}(i, app)
+	}
+	wg.Wait()
+
+	updCache = out
+	updCached = time.Now()
+	return out
+}
+
+// downloadAsset 把资产下到 dataDir，返回本地文件名与字节数。
+func downloadAsset(url, name string) (string, int64, error) {
+	req, _ := http.NewRequest("GET", url, nil)
+	req.Header.Set("User-Agent", "kbx-launcher/"+engineVersion)
+	client := &http.Client{Timeout: 30 * time.Minute}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", 0, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	safe := filepath.Base(name)
+	dst := filepath.Join(dataDir, safe)
+	f, err := os.Create(dst)
+	if err != nil {
+		return "", 0, err
+	}
+	n, err := io.Copy(f, resp.Body)
+	f.Close()
+	if err != nil {
+		return "", 0, err
+	}
+	return safe, n, nil
+}
