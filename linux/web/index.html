@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>整合下载器</title>
+<style>
+  :root { color-scheme: light dark; --line:#e3e3e3; --muted:#6b7280; --accent:#2f81f7; }
+  @media (prefers-color-scheme: dark){ :root{ --line:#2a2a2a; --muted:#9aa0a6; } }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; }
+  .wrap { max-width:880px; margin:0 auto; padding:26px 20px 64px; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  .sub { color:var(--muted); font-size:13px; margin-bottom:20px; }
+  .row { display:flex; gap:10px; }
+  input[type=text]{ flex:1; padding:11px 13px; border:1px solid var(--line); border-radius:9px; font-size:14px; background:transparent; color:inherit; }
+  button { padding:9px 15px; border:1px solid var(--line); border-radius:9px; background:transparent; color:inherit; font-size:13.5px; cursor:pointer; }
+  button.primary { background:#111; color:#fff; border-color:#111; }
+  @media (prefers-color-scheme: dark){ button.primary{ background:#fff; color:#111; border-color:#fff; } }
+  button:disabled { opacity:.45; cursor:default; }
+  h2 { font-size:14px; letter-spacing:.02em; color:var(--muted); font-weight:600; margin:26px 0 8px; }
+  .app { display:flex; align-items:center; gap:12px; border:1px solid var(--line); border-radius:11px; padding:12px 14px; margin-top:9px; }
+  .app .grow { flex:1; min-width:0; }
+  .app .n { font-weight:600; }
+  .app .d { color:var(--muted); font-size:12.5px; margin-top:2px; }
+  .badge { font-size:11.5px; padding:1px 8px; border-radius:999px; border:1px solid var(--line); color:var(--muted); }
+  .badge.up { border-color:var(--accent); color:var(--accent); }
+  .task { border:1px solid var(--line); border-radius:11px; padding:12px 14px; margin-top:9px; }
+  .task .name { font-weight:600; word-break:break-all; }
+  .task .meta, .foot { color:var(--muted); font-size:12.5px; }
+  .task .meta { margin-top:3px; }
+  .bar { height:6px; border-radius:4px; background:var(--line); overflow:hidden; margin-top:9px; }
+  .bar > i { display:block; height:100%; background:var(--accent); width:0; transition:width .25s; }
+  .foot { margin-top:26px; }
+  .err { color:#c0392b; }
+  .mask { position:fixed; inset:0; background:rgba(0,0,0,.42); display:none; align-items:center; justify-content:center; padding:20px; z-index:50; }
+  .mask.on { display:flex; }
+  .dlg { background:Canvas; color:CanvasText; border-radius:14px; max-width:440px; width:100%; padding:20px 22px; box-shadow:0 18px 48px rgba(0,0,0,.28); }
+  .dlg h3 { margin:0 0 6px; font-size:16px; }
+  .dlg p { margin:0 0 14px; font-size:13.5px; color:var(--muted); }
+  .dlg ul { margin:0 0 16px; padding-left:18px; font-size:13.5px; }
+  .dlg .act { display:flex; gap:9px; justify-content:flex-end; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>整合下载器</h1>
+  <div class="sub">内核 Gopeed (GPLv3) · 启动前自动向 GitHub 查询应用更新 <span class="badge" id="env"></span></div>
+
+  <div class="row">
+    <input id="url" type="text" placeholder="粘贴下载链接（http / https / 磁力）" />
+    <button class="primary" id="add">开始下载</button>
+  </div>
+
+  <h2>我的应用 <span id="updcount" class="badge" style="margin-left:4px"></span>
+    <button style="margin-left:8px;padding:4px 9px;font-size:12px" id="recheck">重新检查</button>
+  </h2>
+  <div id="apps"><div class="foot">正在检查…</div></div>
+
+  <h2>下载任务</h2>
+  <div id="list"></div>
+
+  <div class="foot">
+    文件保存位置：<span id="dir">—</span>
+    <button style="margin-left:8px;padding:4px 9px;font-size:12px" id="reveal">打开目录</button>
+  </div>
+</div>
+
+<div class="mask" id="mask">
+  <div class="dlg">
+    <h3>发现应用更新</h3>
+    <p>要不要现在下载并安装？</p>
+    <ul id="dlglist"></ul>
+    <div class="act">
+      <button id="later">稍后</button>
+      <button class="primary" id="now">下载并安装</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = s => document.querySelector(s);
+const state = { tasks: [], apps: [], dataDir: '', prompted: false, busy: false };
+
+const human = b => {
+  if (!b) return '—';
+  const u = ['B','KB','MB','GB','TB']; let i = 0, n = b;
+  while (n >= 1024 && i < u.length-1) { n /= 1024; i++; }
+  return n.toFixed(i ? 1 : 0) + ' ' + u[i];
+};
+const statusZh = { running:'下载中', wait:'排队中', pause:'已暂停', done:'已完成', error:'失败' };
+
+async function api(path, opt){
+  const r = await fetch('/api/v1' + path, opt);
+  const t = await r.text();
+  try { return JSON.parse(t); } catch { return { code:-1, msg:t }; }
+}
+
+async function loadApps(force){
+  try {
+    const d = await fetch('/kbx/updates' + (force ? '?force=1' : '')).then(r => r.json());
+    state.apps = d.items || [];
+  } catch { state.apps = []; }
+  renderApps();
+  const ups = state.apps.filter(a => a.state === 'update');
+  const badge = $('#updcount');
+  badge.textContent = ups.length ? (ups.length + ' 个可更新') : '已检查';
+  badge.className = 'badge' + (ups.length ? ' up' : '');
+  if (ups.length && !state.prompted) { state.prompted = true; openDialog(ups); }
+}
+
+function renderApps(){
+  const box = $('#apps');
+  if (!state.apps.length) { box.innerHTML = '<div class="foot">没有配置应用清单</div>'; return; }
+  box.innerHTML = state.apps.map(a => {
+    const tone = a.state === 'update' ? ' up' : '';
+    const label = a.state === 'update' ? '有更新'
+                : a.state === 'uptodate' ? '最新'
+                : a.state === 'noasset' ? '无本端包'
+                : a.state === 'norelease' ? '未发布'
+                : '查询失败';
+    const btn = a.state === 'update'
+      ? `<button data-up="${a.id}">更新</button>`
+      : `<button data-repo="${a.repo}">仓库</button>`;
+    return `<div class="app">
+      <div class="grow">
+        <div class="n">${esc(a.name)} <span class="badge${tone}">${label}</span></div>
+        <div class="d">${esc(a.current || '—')} → ${esc(a.latest || '—')} · ${esc(a.message || '')}</div>
+      </div>
+      ${btn}
+    </div>`;
+  }).join('');
+  box.querySelectorAll('[data-up]').forEach(b => b.onclick = () => doUpdate(b.getAttribute('data-up'), b));
+  box.querySelectorAll('[data-repo]').forEach(b => b.onclick = () => {
+    const u = 'https://github.com/' + b.getAttribute('data-repo');
+    fetch('/kbx/open?u=' + encodeURIComponent(u), { method:'POST' }).catch(()=>{});
+  });
+}
+
+async function doUpdate(id, btn){
+  if (state.busy) return;
+  state.busy = true;
+  const old = btn.textContent;
+  btn.textContent = '下载中…'; btn.disabled = true;
+  try {
+    const r = await fetch('/kbx/update', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ id }) });
+    const d = await r.json();
+    if (!d.ok) { alert(d.message || '更新失败'); return; }
+    btn.textContent = '安装…';
+    const r2 = await fetch('/kbx/install', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ name: d.saved }) });
+    const d2 = await r2.json();
+    if (!d2.ok) { alert(d2.message || '安装失败'); }
+    await loadApps(true);
+  } catch (e) {
+    alert('更新异常: ' + e.message);
+  } finally {
+    state.busy = false; btn.disabled = false;
+    if (btn.textContent === '安装…') btn.textContent = old;
+  }
+}
+
+function openDialog(ups){
+  $('#dlglist').innerHTML = ups.map(u => `<li>${esc(u.name)}：${esc(u.current || '未安装')} → <b>${esc(u.latest)}</b></li>`).join('');
+  $('#mask').classList.add('on');
+  $('#now').onclick = async () => {
+    $('#mask').classList.remove('on');
+    for (const u of ups) {
+      const b = document.querySelector('[data-up="' + u.id + '"]') || document.createElement('button');
+      await doUpdate(u.id, b);
+    }
+  };
+  $('#later').onclick = () => $('#mask').classList.remove('on');
+}
+
+async function refresh(){
+  const d = await api('/tasks');
+  if (d && d.data) { state.tasks = d.data; render(); }
+}
+
+function render(){
+  const list = $('#list');
+  if (!state.tasks.length) { list.innerHTML = '<div class="foot">还没有任务</div>'; return; }
+  list.innerHTML = state.tasks.map(t => {
+    const meta = t.meta || {}, res = meta.res || {}, req = meta.req || {};
+    const name = (res.name || (req.url||'').split('/').pop().split('?')[0] || t.id);
+    const p = t.progress || {};
+    const done = p.downloaded || 0, total = res.size || 0;
+    const pct = total > 0 ? Math.min(100, done*100/total) : 0;
+    const st = statusZh[t.status] || t.status;
+    const speed = p.speed ? human(p.speed)+'/s' : '';
+    const err = t.error && (t.error.message || '');
+    return `<div class="task">
+      <div class="name">${esc(name)}</div>
+      <div class="meta">${st} · ${human(done)}${total ? ' / '+human(total) : ''} ${speed ? '· '+speed : ''}</div>
+      ${t.status==='running'||t.status==='wait' ? `<div class="bar"><i style="width:${pct}%"></i></div>` : ''}
+      ${err ? `<div class="meta err">${esc(err)}</div>` : ''}
+      ${t.status==='done' ? `<div style="margin-top:9px"><button data-install="${esc(name)}">安装 / 打开</button></div>` : ''}
+    </div>`;
+  }).join('');
+  list.querySelectorAll('[data-install]').forEach(b => b.onclick = () => install(b.getAttribute('data-install'), b));
+}
+
+function esc(s){ return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+async function install(name, btn){
+  btn.disabled = true;
+  const r = await fetch('/kbx/install', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ name }) });
+  const d = await r.json().catch(()=>({ok:false,message:'响应异常'}));
+  btn.textContent = d.ok ? '已处理' : '失败';
+  if (!d.ok) { alert(d.message || '处理失败'); btn.disabled = false; btn.textContent = '安装 / 打开'; }
+  else setTimeout(()=>{ btn.textContent = '安装 / 打开'; btn.disabled = false; }, 1600);
+}
+
+$('#add').onclick = async () => {
+  const url = $('#url').value.trim();
+  if (!url) return;
+  $('#add').disabled = true;
+  const d = await api('/tasks', { method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ req: { url }, opts: { path: state.dataDir } }) });
+  $('#add').disabled = false;
+  if (d && d.code !== 0) alert(d.msg || '创建任务失败');
+  else { $('#url').value = ''; setTimeout(refresh, 300); }
+};
+$('#url').addEventListener('keydown', e => { if (e.key === 'Enter') $('#add').click(); });
+$('#reveal').onclick = () => fetch('/kbx/reveal', { method:'POST' });
+$('#recheck').onclick = () => { state.prompted = false; loadApps(true); };
+
+fetch('/kbx/env').then(r => r.json()).then(d => {
+  state.dataDir = d.dataDir || '';
+  $('#env').textContent = d.os + '/' + d.arch;
+  $('#dir').textContent = d.dataDir;
+}).catch(()=>{}).finally(() => loadApps(false));
+
+refresh();
+setInterval(refresh, 900);
+</script>
+</body>
+</html>
