@@ -1,0 +1,20 @@
+# 构建产物
+android/.gradle/
+android/app/build/
+android/build/
+android/local.properties
+android/libs/*.aar
+
+# 引擎与运行时数据（程序自己生成，不要提交）
+linux/engine/
+linux/data/
+linux/apps/
+linux/engine.log
+windows/engine/
+windows/data/
+windows/apps/
+windows/engine.log
+
+# 系统
+.DS_Store
+Thumbs.db
