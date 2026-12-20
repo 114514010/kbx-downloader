@@ -53,7 +53,8 @@ object GithubProbe {
         null
     }
 
-    private val hrefRe = Regex("""href="(/[^"]+/releases/download/[^"]+)""")
+    // 结尾那个引号不能省：匹配 href="…releases/download/…"
+    private val hrefRe = Regex("""href="(/[^"]+/releases/download/[^"]+)"""")
 
     fun assets(repo: String, tag: String): List<Pair<String, String>> {
         val page = get("https://github.com/$repo/releases/expanded_assets/$tag") ?: return emptyList()
