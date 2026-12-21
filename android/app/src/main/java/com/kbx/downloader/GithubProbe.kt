@@ -2,54 +2,67 @@ package com.kbx.downloader
 
 import okhttp3.Request
 import org.json.JSONObject
-import java.net.URLDecoder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 /**
  * 版本探测层。不依赖 Context，可在 JVM 上直接测。
  *
  * 为什么不用 releases/latest 页面：实测所有公共加速站都不透传那里的 302
  * （gh-proxy 跳自己首页、ghps.cc 跳到广告域名），所以国内根本拿不到 tag。
- * 改用 REST API —— gh-proxy 这类站对 API 的小请求是能代理的，实测 1 秒内返回。
+ * 改用 REST API —— 加速站对 API 这种小请求是能代理的。
  *
- * 顺序：直连 API → gh-proxy 代理 API → 其它代理 API → 最后才退回页面解析。
- * 全程带 30 分钟缓存，避免每次进 App 都重复打。
+ * 这里只做「小请求」，超时必须短：下载用的测速排序绝不能出现在这条路径上，
+ * 否则一个源卡 15 秒、几个源串起来界面就一直转。
  */
 object GithubProbe {
 
-    private const val UA = "kbx-launcher/0.3"
     private const val CACHE_MS = 30 * 60 * 1000L
 
     data class Release(val tag: String, val assets: List<Pair<String, String>>)
 
+    /** 单次探测的客户端：6 秒必返，避免任何一个源拖住整条链路 */
+    private val quick = Net.client.newBuilder()
+        .callTimeout(6, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(6, TimeUnit.SECONDS)
+        .build()
+
     private val cache = ConcurrentHashMap<String, Pair<Long, Release?>>()
 
-    private fun apiUrls(repo: String) = listOf(
-        "https://api.github.com/repos/$repo/releases/latest",
-        "https://gh-proxy.com/https://api.github.com/repos/$repo/releases/latest",
-        "https://ghproxy.net/https://api.github.com/repos/$repo/releases/latest",
-        "https://gh-proxy.net/https://api.github.com/repos/$repo/releases/latest",
-        "https://ghproxy.cc/https://api.github.com/repos/$repo/releases/latest",
-    )
+    /** 上次成功过的前缀，下次优先用它，省一次超时 */
+    @Volatile private var goodPrefix: String? = null
 
-    /** 拿 tag + 资产；null 表示仓库确实没发过 release */
+    // 国内优先 gh-proxy：实测它代理 API 1 秒内返回，而直连 api.github.com 是 403
+    private fun apiUrls(repo: String): List<String> {
+        val api = "https://api.github.com/repos/$repo/releases/latest"
+        val list = ArrayList<String>()
+        goodPrefix?.let { if (it.isNotEmpty()) list += it + api }
+        list += "https://gh-proxy.com/$api"
+        list += api
+        list += "https://ghproxy.net/$api"
+        list += "https://gh-proxy.net/$api"
+        return list.distinct()
+    }
+
     fun release(repo: String, force: Boolean = false): Release? {
         val hit = cache[repo]
         if (!force && hit != null && System.currentTimeMillis() - hit.first < CACHE_MS) return hit.second
-        val r = fetchApi(repo) ?: fetchPage(repo)
+        val r = fetchApi(repo)
         cache[repo] = System.currentTimeMillis() to r
         return r
     }
 
     private fun fetchApi(repo: String): Release? {
         var lastErr: Throwable? = null
+        val tried = ArrayList<String>()
         for (u in apiUrls(repo)) {
             try {
                 val req = Request.Builder().url(u)
-                    .header("User-Agent", UA)
+                    .header("User-Agent", Net.UA)
                     .header("Accept", "application/vnd.github+json")
                     .build()
-                Net.client.newCall(req).execute().use { r ->
+                quick.newCall(req).execute().use { r ->
                     when {
                         r.code == 404 -> return null          // 这个仓库真没发过 release
                         r.isSuccessful -> {
@@ -59,14 +72,19 @@ object GithubProbe {
                             val tag = o.optString("tag_name")
                             if (tag.isBlank()) return null
                             val list = ArrayList<Pair<String, String>>()
-                            val arr = o.optJSONArray("assets")
-                            if (arr != null) {
+                            o.optJSONArray("assets")?.let { arr ->
                                 for (i in 0 until arr.length()) {
                                     val a = arr.optJSONObject(i) ?: continue
                                     val name = a.optString("name")
                                     val url = a.optString("browser_download_url")
                                     if (name.isNotEmpty() && url.isNotEmpty()) list += name to url
                                 }
+                            }
+                            goodPrefix = when {
+                                u.startsWith("https://gh-proxy.com/") -> "https://gh-proxy.com/"
+                                u.startsWith("https://ghproxy.net/") -> "https://ghproxy.net/"
+                                u.startsWith("https://gh-proxy.net/") -> "https://gh-proxy.net/"
+                                else -> ""
                             }
                             return Release(tag, list)
                         }
@@ -75,46 +93,23 @@ object GithubProbe {
                 }
             } catch (t: Throwable) {
                 lastErr = t
+                tried += u.substringBefore("/repos/")
             }
         }
         throw IllegalStateException(
-            "版本查询失败：${lastErr?.message ?: lastErr?.javaClass?.simpleName ?: "所有接口都不通"}", lastErr
-        )
-    }
-
-    /** 兜底：解析 releases/latest 的 302 + expanded_assets 页面（部分环境直连可用） */
-    private fun fetchPage(repo: String): Release? {
-        var lastErr: Throwable? = null
-        for (s in Net.rankedSources()) {
-            try {
-                val req = Request.Builder()
-                    .url(Net.rewrite(s.prefix, "https://github.com/$repo/releases/latest"))
-                    .header("User-Agent", UA).build()
-                val loc = Net.client.newCall(req).execute().use { r ->
-                    if (r.code >= 400) throw IllegalStateException("HTTP ${r.code}")
-                    r.header("Location") ?: throw IllegalStateException("没有跳转头")
-                }
-                if (!loc.contains("/releases/tag/")) return null   // 跳去 /releases = 没发版
-                val raw = loc.substringAfter("/releases/tag/").substringBefore("?").substringBefore("#")
-                val tag = runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
-                if (tag.isBlank()) return null
-                return Release(tag, assets(repo, tag, s.prefix))
-            } catch (t: Throwable) {
-                lastErr = t
-            }
-        }
-        throw IllegalStateException(
-            "版本查询失败：${lastErr?.message ?: "所有源都不通"}", lastErr
+            "所有通道都不通（${tried.distinct().joinToString("/")}）· ${lastErr?.message ?: lastErr?.javaClass?.simpleName ?: "无响应"}",
+            lastErr
         )
     }
 
     private val hrefRe = Regex("""href="(/[^"]+/releases/download/[^"]+)"""")
 
+    /** 仅用于兜底场景：从 release 页解析资产 */
     fun assets(repo: String, tag: String, prefix: String = ""): List<Pair<String, String>> {
         val req = Request.Builder()
             .url(Net.rewrite(prefix, "https://github.com/$repo/releases/expanded_assets/$tag"))
-            .header("User-Agent", UA).build()
-        val page = Net.client.newCall(req).execute().use { r ->
+            .header("User-Agent", Net.UA).build()
+        val page = quick.newCall(req).execute().use { r ->
             if (!r.isSuccessful) throw IllegalStateException("HTTP ${r.code}")
             r.body?.string().orEmpty()
         }
@@ -130,4 +125,39 @@ object GithubProbe {
     }
 
     fun norm(v: String) = v.trim().lowercase().removePrefix("v")
+
+    // ---------- 网络诊断 ----------
+
+    data class Diag(val name: String, val ok: Boolean, val ms: Long, val note: String)
+
+    /**
+     * 逐个探「查版本」要用的通道，把每条的结果都给用户看。
+     * 用户说「连不上」时，这张表能直接指出是哪一段断的。
+     */
+    fun diagnose(): List<Diag> {
+        val probes = listOf(
+            "直连 api.github.com" to "https://api.github.com/repos/114514010/course-timetable/releases/latest",
+            "gh-proxy 代理" to "https://gh-proxy.com/https://api.github.com/repos/114514010/course-timetable/releases/latest",
+            "ghproxy.net 代理" to "https://ghproxy.net/https://api.github.com/repos/114514010/course-timetable/releases/latest",
+            "直连 github.com" to "https://github.com/114514010/course-timetable",
+        )
+        return probes.map { (name, url) ->
+            val t0 = System.currentTimeMillis()
+            try {
+                val req = Request.Builder().url(url).header("User-Agent", Net.UA).build()
+                quick.newCall(req).execute().use { r ->
+                    val ms = System.currentTimeMillis() - t0
+                    val ok = r.isSuccessful || r.code == 404
+                    val note = when {
+                        r.code == 404 -> "通了，仓库无 release"
+                        ok -> "通了 HTTP ${r.code}"
+                        else -> "HTTP ${r.code}"
+                    }
+                    Diag(name, ok, ms, note)
+                }
+            } catch (t: Throwable) {
+                Diag(name, false, System.currentTimeMillis() - t0, t.javaClass.simpleName + "：" + (t.message ?: ""))
+            }
+        }
+    }
 }

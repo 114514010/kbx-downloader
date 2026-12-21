@@ -3,6 +3,7 @@ package com.kbx.downloader
 import android.content.Context
 import java.io.File
 import java.util.concurrent.Callable
+import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -72,24 +73,34 @@ object Apps {
     }
 
     /**
-     * 并发查三个应用。串行查在国内网络下会连着卡三段时间，界面就一直「检查中…」。
-     * 每个任务再兜一个 45 秒上限，保证一定返回。
+     * 并发查，但**查到一个就先给一条** —— 三个仓库串起来查，界面会长时间停在「检查中…」。
+     * 每个任务 20 秒上限，超时补一条明确的失败，绝不静默留空白。
      */
-    fun checkAll(ctx: Context): List<Update> {
+    fun checkAll(ctx: Context, onEach: (Update) -> Unit = {}): List<Update> {
         val pool = Executors.newFixedThreadPool(list.size.coerceAtLeast(1))
-        return try {
-            val futures = list.map { e -> e to pool.submit(Callable { checkOne(ctx, e) }) }
-            futures.map { (e, f) ->
-                try {
-                    f.get(45, TimeUnit.SECONDS)
-                } catch (t: Throwable) {
-                    Update(e.id, e.name, e.repo, installed(ctx, e.id), "", "error",
-                        "检查超时：${t.message ?: t.javaClass.simpleName}")
+        val ecs = ExecutorCompletionService<Update>(pool)
+        val out = ArrayList<Update>()
+        try {
+            list.forEach { e -> ecs.submit(Callable { checkOne(ctx, e) }) }
+            repeat(list.size) {
+                val f = ecs.poll(20, TimeUnit.SECONDS)
+                if (f != null) {
+                    val u = runCatching { f.get() }.getOrNull()
+                    if (u != null) {
+                        out += u
+                        onEach(u)
+                    }
                 }
             }
         } finally {
             pool.shutdownNow()
         }
+        list.filter { e -> out.none { it.id == e.id } }.forEach { e ->
+            val u = Update(e.id, e.name, e.repo, installed(ctx, e.id), "", "error", "检查超时（20 秒无响应）")
+            out += u
+            onEach(u)
+        }
+        return out
     }
 
     /** 下载到私有 Downloads 目录，交给 Net 做多源分段并发 */

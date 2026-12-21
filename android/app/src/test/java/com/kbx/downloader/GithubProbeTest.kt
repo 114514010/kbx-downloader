@@ -3,6 +3,7 @@ package com.kbx.downloader
 import org.junit.Assume.assumeFalse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -65,5 +66,36 @@ class GithubProbeTest {
         )
         assertEquals("kcb-2.3.1.apk", Apps.pickApk(mixed)!!.first)
         assertEquals(null, Apps.pickApk(mixed.filter { !it.first.endsWith(".apk") }))
+    }
+
+    @Test
+    fun `非链接输入必须被拒绝`() {
+        // 用户实测：输入「百度」它直接把 baidu.com 抓了下来
+        val (link, err) = Net.normalizeLink("百度")
+        assertNull("中文词不能当链接", link)
+        assertTrue("要给用户说明原因", err.contains("不是下载链接"))
+
+        assertNull(Net.normalizeLink("随便打几个字").first)
+        assertNull(Net.normalizeLink("").first)
+    }
+
+    @Test
+    fun `裸域名补 https，完整链接原样放行`() {
+        assertEquals("https://www.baidu.com", Net.normalizeLink("www.baidu.com").first)
+        assertEquals("https://example.com/file.zip", Net.normalizeLink("example.com/file.zip").first)
+        assertEquals("https://a.b.com:8080/x", Net.normalizeLink("https://a.b.com:8080/x").first)
+        assertEquals("magnet:?xt=urn:btih:abcdef123456", Net.normalizeLink("magnet:?xt=urn:btih:abcdef123456").first)
+    }
+
+    @Test
+    fun `只有 apk 才进 Android 端的更新候选`() {
+        val mixed = listOf(
+            "app-windows.zip" to "u1",
+            "app-linux.tar.gz" to "u2",
+            "app.apk" to "u3",
+        )
+        val pick = Apps.pickApk(mixed)
+        assertEquals("app.apk", pick?.first)
+        assertNull(Apps.pickApk(listOf("a.exe" to "u", "b.deb" to "u")))
     }
 }

@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicLong
  */
 object Net {
 
-    private const val UA = "kbx-launcher/0.3"
+    const val UA = "kbx-launcher/0.3"
 
     data class Source(val name: String, val prefix: String)
 
@@ -39,6 +39,26 @@ object Net {
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
+
+    /**
+     * 链接校验。之前任何字符串都直接丢给引擎，所以输入「百度」它真去抓了 baidu.com。
+     * 现在只放行真正的下载链接；裸域名补 https；其余一律拒绝并说明原因。
+     */
+    fun normalizeLink(raw: String): Pair<String?, String> {
+        val s = raw.trim()
+        if (s.isEmpty()) return null to "请输入下载链接"
+        if (s.startsWith("magnet:?", ignoreCase = true)) {
+            return if (s.length > 12) s to "" else null to "磁力链接不完整"
+        }
+        val lower = s.lowercase()
+        if (lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("ftp://")) {
+            return if (s.length < 12) null to "链接不完整" else s to ""
+        }
+        if (lower.startsWith("www.")) return "https://$s" to ""
+        val domain = Regex("""^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+(:\d+)?(/[^\s]*)?$""")
+        if (domain.matches(s)) return "https://$s" to ""
+        return null to "「$s」不是下载链接。要下网页请直接在浏览器打开；这里只收 http/https/ftp 或磁力链接"
+    }
 
     fun rewrite(prefix: String, url: String) = if (prefix.isEmpty()) url else prefix + url
 
