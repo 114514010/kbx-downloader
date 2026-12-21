@@ -88,7 +88,75 @@ var assetHref = regexp.MustCompile(`href="(/[^"]+/releases/download/[^"]+)"`)
 
 // latestRelease 不打 api.github.com（匿名额度太容易耗尽），
 // 走 releases/latest 的重定向拿 tag，再抓 expanded_assets 里的资产链接。
+// releaseFromAPI 走 REST API 拿 tag 与资产。
+// 为什么优先它：实测所有公共加速站都不透传 releases/latest 的 302（要么跳自己首页，
+// 要么跳到广告域名），但同一批站对 api.github.com 的小请求是能代理的。
+// done=false 表示这条链路都没通，调用方应退回页面解析。
+func releaseFromAPI(repo string) (tag string, assets []ghAsset, done bool, err error) {
+	api := "https://api.github.com/repos/" + repo + "/releases/latest"
+	cands := []string{api}
+	for _, p := range mirrorPrefixes {
+		if p != "" {
+			cands = append(cands, p+api)
+		}
+	}
+	cl := &http.Client{Timeout: 20 * time.Second}
+	var last error
+	for _, u := range cands {
+		req, _ := http.NewRequest("GET", u, nil)
+		req.Header.Set("User-Agent", "kbx-launcher/"+engineVersion)
+		req.Header.Set("Accept", "application/vnd.github+json")
+		resp, e := cl.Do(req)
+		if e != nil {
+			last = e
+			continue
+		}
+		if resp.StatusCode == 404 {
+			resp.Body.Close()
+			return "", nil, true, nil // 这个仓库确实没发过 release
+		}
+		if resp.StatusCode != 200 {
+			resp.Body.Close()
+			last = fmt.Errorf("HTTP %d", resp.StatusCode)
+			continue
+		}
+		var out struct {
+			TagName string `json:"tag_name"`
+			Assets  []struct {
+				Name string `json:"name"`
+				URL  string `json:"browser_download_url"`
+			} `json:"assets"`
+		}
+		derr := json.NewDecoder(resp.Body).Decode(&out)
+		resp.Body.Close()
+		if derr != nil {
+			last = derr
+			continue
+		}
+		if out.TagName == "" {
+			return "", nil, true, nil
+		}
+		for _, a := range out.Assets {
+			if a.Name != "" && a.URL != "" {
+				assets = append(assets, ghAsset{Name: a.Name, URL: a.URL})
+			}
+		}
+		return out.TagName, assets, true, nil
+	}
+	return "", nil, false, last
+}
+
 func latestRelease(repo string) (tag, releaseURL string, assets []ghAsset, err error) {
+	// 先走 API；页面方式只作为兜底保留
+	if t, a, done, apiErr := releaseFromAPI(repo); done {
+		if t == "" {
+			return "", "", nil, nil
+		}
+		logf("%s 版本来自 API: %s", repo, t)
+		return t, "https://github.com/" + repo + "/releases/tag/" + url.PathEscape(t), a, nil
+	} else {
+		logf("%s API 不通（%v），退回页面解析", repo, apiErr)
+	}
 	req, _ := http.NewRequest("GET", "https://github.com/"+repo+"/releases/latest", nil)
 	req.Header.Set("User-Agent", "kbx-launcher/"+engineVersion)
 	resp, err := noRedirect.Do(req)

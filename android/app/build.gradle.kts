@@ -11,8 +11,11 @@ android {
         applicationId = "com.kbx.downloader"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 3
+        versionName = "0.3"
+
+        // 内核是 arm64 单架构，别让 x86 设备装上去再崩
+        ndk { abiFilters += listOf("arm64-v8a") }
     }
 
     buildTypes {
@@ -45,6 +48,9 @@ android {
 }
 
 dependencies {
+    // Gopeed 内核的 Java 桥（从 libgopeed-arm64-v8a.aar 的 classes.jar 提出）
+    implementation(files("libs/libgopeed.jar"))
+
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-compose:1.9.0")
     implementation(platform("androidx.compose:compose-bom:2024.06.00"))

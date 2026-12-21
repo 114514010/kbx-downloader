@@ -6,9 +6,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -59,19 +57,12 @@ class MainActivity : ComponentActivity() {
     private var checking by mutableStateOf(false)
     private var askUpdate by mutableStateOf(false)
 
-    private val pickAar = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        if (uri == null) return@registerForActivityResult
-        status = "正在导入…"
-        Thread {
-            runCatching { Engine.importAar(this, uri) }
-                .onSuccess { runOnUiThread { status = "内核已导入（${humanSize(it)}）" } }
-                .onFailure { runOnUiThread { status = "导入失败：${it.message}" } }
-        }.start()
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         status = Engine.statusText(this)
+
+        // 内核已内置，进来自动起，不用用户点任何东西
+        autoStartEngine()
 
         // 任务列表轮询
         lifecycleScope.launch {
@@ -109,8 +100,7 @@ class MainActivity : ComponentActivity() {
                         updates = updates,
                         checking = checking,
                         askUpdate = askUpdate,
-                        onPickKernel = { pickAar.launch(arrayOf("*/*")) },
-                        onStartEngine = ::startEngine,
+                        onStartEngine = ::autoStartEngine,
                         onAdd = ::addTask,
                         onInstallTask = ::installApk,
                         onInstallUpdate = ::installUpdate,
@@ -122,7 +112,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun startEngine() {
+    private fun autoStartEngine() {
+        if (Engine.loaded) {
+            status = Engine.statusText(this)
+            return
+        }
         status = "正在启动内核…"
         Thread {
             runCatching { Engine.start(this) }
@@ -130,9 +124,11 @@ class MainActivity : ComponentActivity() {
                     Gopeed.subscribe { payload ->
                         runOnUiThread { tasks = mergeEvent(tasks, payload) }
                     }
-                    runOnUiThread { status = "内核已启动${if (p > 0) " · 端口 $p" else ""}" }
+                    runOnUiThread { status = "内核已就绪${if (p > 0) " · 端口 $p" else ""}" }
                 }
-                .onFailure { runOnUiThread { status = "启动失败：${it.message}" } }
+                .onFailure { e ->
+                    runOnUiThread { status = "内核启动失败：${e.message}" }
+                }
         }.start()
     }
 
@@ -148,7 +144,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun addTask(url: String) {
-        if (!Gopeed.ready()) { status = "先导入并启动内核"; return }
+        if (!Gopeed.ready()) {
+            status = "内核还没就绪，稍等一下再试"
+            return
+        }
         val dir = Engine.downloadDir(this).absolutePath
         val body = JSONObject().apply {
             put("req", JSONObject().put("url", url))
@@ -223,7 +222,6 @@ private fun Home(
     updates: List<Apps.Update>,
     checking: Boolean,
     askUpdate: Boolean,
-    onPickKernel: () -> Unit,
     onStartEngine: () -> Unit,
     onAdd: (String) -> Unit,
     onInstallTask: (Gopeed.Task) -> Unit,
@@ -256,7 +254,7 @@ private fun Home(
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         Text("整合下载器", fontSize = 22.sp, fontWeight = FontWeight.Bold)
-        Text("内核 Gopeed（GPLv3）· 启动前查 GitHub 应用更新", fontSize = 12.sp)
+        Text("内核 Gopeed（GPLv3）已内置 · 启动前查 GitHub 应用更新", fontSize = 12.sp)
         Spacer(Modifier.height(10.dp))
 
         Card {
@@ -264,9 +262,7 @@ private fun Home(
                 Text(status, fontSize = 13.sp)
                 Spacer(Modifier.height(8.dp))
                 Row {
-                    OutlinedButton(onClick = onPickKernel) { Text("导入内核 AAR") }
-                    Spacer(Modifier.width(8.dp))
-                    Button(onClick = onStartEngine) { Text("启动内核") }
+                    OutlinedButton(onClick = onStartEngine) { Text("重新启动内核") }
                 }
             }
         }

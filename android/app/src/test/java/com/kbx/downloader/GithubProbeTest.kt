@@ -13,13 +13,15 @@ class GithubProbeTest {
     fun probesRealRepos() {
         // 沙箱/内网环境可能连不上 GitHub（TLS 证书受限），这种情况跳过而不是误报失败
         try {
-            GithubProbe.latestTag("114514010/course-timetable")
-        } catch (e: IllegalStateException) {
-            assumeFalse("当前环境访问不了 GitHub，跳过：" + e.message, true)
+            GithubProbe.release("114514010/course-timetable", force = true)
+        } catch (e: Throwable) {
+            // JVM 单测环境没有 Android 的 org.json 实现、也常连不上 GitHub，这种情况跳过
+            assumeFalse("当前环境跑不了真实网络用例，跳过：" + e.message, true)
         }
         for (e in Apps.list) {
-            val tag = GithubProbe.latestTag(e.repo)
-            val assets = if (tag == null) emptyList() else GithubProbe.assets(e.repo, tag)
+            val rel = GithubProbe.release(e.repo)
+            val tag = rel?.tag
+            val assets = rel?.assets ?: emptyList()
             val u = Apps.decide(e, "", tag, assets)
             println("APPS>> ${e.name} repo=${e.repo} tag=$tag assets=${assets.map { it.first }} state=${u.state} msg=${u.message}")
             assertTrue("状态不该是 error", u.state != "error")
@@ -29,13 +31,14 @@ class GithubProbeTest {
     @Test
     fun courseTimetableHasApk() {
         val e = Apps.list.first { it.id == "course-timetable" }
-        val tag = try {
-            GithubProbe.latestTag(e.repo)
-        } catch (ex: IllegalStateException) {
-            assumeFalse("当前环境访问不了 GitHub，跳过：" + ex.message, true); return
+        val rel = try {
+            GithubProbe.release(e.repo, force = true)
+        } catch (ex: Throwable) {
+            assumeFalse("当前环境跑不了真实网络用例，跳过：" + ex.message, true); return
         }
-        assertNotNull("课程表应该有正式 release", tag)
-        val assets = GithubProbe.assets(e.repo, tag!!)
+        assertNotNull("课程表应该有正式 release", rel)
+        val tag = rel!!.tag
+        val assets = rel.assets
         val apk = Apps.pickApk(assets)
         assertNotNull("应该挑出 apk，实际=${assets.map { it.first }}", apk)
         assertTrue("挑出来的必须是 apk，实际=${apk!!.first}", apk.first.endsWith(".apk"))

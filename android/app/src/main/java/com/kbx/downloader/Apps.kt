@@ -1,12 +1,14 @@
 package com.kbx.downloader
 
 import android.content.Context
-import okhttp3.Request
 import java.io.File
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * 本端的应用清单与 GitHub 自动更新。清单只列 Android 能装的东西（.apk）。
- * 网络探测在 GithubProbe 里，这里只管清单、版本比较和落盘。
+ * 版本探测在 GithubProbe，下载在 Net，这里只管清单、版本比较和落盘。
  */
 object Apps {
 
@@ -62,38 +64,38 @@ object Apps {
     fun checkOne(ctx: Context, e: Entry): Update {
         val current = installed(ctx, e.id)
         return try {
-            val tag = GithubProbe.latestTag(e.repo)
-            decide(e, current, tag, if (tag == null) emptyList() else GithubProbe.assets(e.repo, tag))
+            val rel = GithubProbe.release(e.repo)
+            decide(e, current, rel?.tag, rel?.assets ?: emptyList())
         } catch (t: Throwable) {
             Update(e.id, e.name, e.repo, current, "", "error", "检查失败：${t.message}")
         }
     }
 
-    fun checkAll(ctx: Context): List<Update> = list.map { checkOne(ctx, it) }
-
-    /** 下载到私有 Downloads 目录，返回文件 */
-    fun download(ctx: Context, u: Update, onProgress: (Long, Long) -> Unit = { _, _ -> }): File {
-        val dir = Engine.downloadDir(ctx)
-        val f = File(dir, u.assetName)
-        val req = Request.Builder().url(u.assetUrl).header("User-Agent", "kbx-launcher/0.1").build()
-        GithubProbe.follow.newCall(req).execute().use { r ->
-            if (!r.isSuccessful) throw IllegalStateException("HTTP ${r.code}")
-            val total = r.body?.contentLength() ?: -1L
-            r.body!!.byteStream().use { input ->
-                f.outputStream().use { out ->
-                    val buf = ByteArray(64 * 1024)
-                    var done = 0L
-                    var last = 0L
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
-                        done += n
-                        if (done - last > 512 * 1024) { last = done; onProgress(done, total) }
-                    }
+    /**
+     * 并发查三个应用。串行查在国内网络下会连着卡三段时间，界面就一直「检查中…」。
+     * 每个任务再兜一个 45 秒上限，保证一定返回。
+     */
+    fun checkAll(ctx: Context): List<Update> {
+        val pool = Executors.newFixedThreadPool(list.size.coerceAtLeast(1))
+        return try {
+            val futures = list.map { e -> e to pool.submit(Callable { checkOne(ctx, e) }) }
+            futures.map { (e, f) ->
+                try {
+                    f.get(45, TimeUnit.SECONDS)
+                } catch (t: Throwable) {
+                    Update(e.id, e.name, e.repo, installed(ctx, e.id), "", "error",
+                        "检查超时：${t.message ?: t.javaClass.simpleName}")
                 }
             }
+        } finally {
+            pool.shutdownNow()
         }
+    }
+
+    /** 下载到私有 Downloads 目录，交给 Net 做多源分段并发 */
+    fun download(ctx: Context, u: Update, onProgress: (Long, Long) -> Unit = { _, _ -> }): File {
+        val f = File(Engine.downloadDir(ctx), u.assetName)
+        Net.download(u.assetUrl, f, onProgress)
         if (f.length() < 1024) throw IllegalStateException("下载内容异常（${f.length()} 字节）")
         markInstalled(ctx, u.id, u.latest)
         return f

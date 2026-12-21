@@ -187,24 +187,12 @@ func fetchEngine() error {
 	)
 	logf("下载 %s", engineURL)
 
-	resp, err := getWithMirror(engineURL)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
 	tmp := filepath.Join(engineDir, "engine.zip")
-	f, err := os.Create(tmp)
-	if err != nil {
+	if err := downloadTo(engineURL, tmp); err != nil {
 		return err
 	}
-	n, err := io.Copy(f, resp.Body)
-	f.Close()
-	if err != nil {
-		return err
-	}
-	if n < 5<<20 {
-		return fmt.Errorf("下载不完整（%d 字节）", n)
+	if st, err := os.Stat(tmp); err != nil || st.Size() < 5<<20 {
+		return fmt.Errorf("下载不完整（%v 字节）", st)
 	}
 
 	zr, err := zip.OpenReader(tmp)

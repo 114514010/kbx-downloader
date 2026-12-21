@@ -5,9 +5,9 @@
 
 ```
 整合下载器/
-├─ android/    Android 工程 + 成品 app-debug.apk + 内核 libgopeed-arm64-v8a.aar
-├─ linux/      kbx-dl（Go 单文件壳）+ 内嵌网页 UI
-└─ windows/    kbx-dl.exe（同上，Windows 安装逻辑）
+├─ android/    Android 工程（Compose + 反射调 Gopeed 内核）
+├─ linux/      kbx-downloader（Go 单文件壳）+ 内嵌网页 UI
+└─ windows/    kbx-downloader.exe（同上，Windows 安装逻辑）
 ```
 
 ## 三条硬规则
@@ -21,114 +21,69 @@
 拒绝是**写进安装接口**的，不是靠界面藏起来——把 `.apk` 丢给 Linux 端的 `/kbx/install`，它会直接回
 `fake.apk 属于 android 端的产物，Linux 端不安装它`。
 
+## 国内网络怎么处理（v0.3.0 重点）
+
+直连 GitHub 在国内基本不通，公共加速站也大面积失效。实测结果（2026-12）：
+
+| 站点 | 元数据（API） | 大文件下载 |
+|---|---|---|
+| 直连 github.com | 403 限流 | 2.96 MB/s（境外可达，境内通常不通） |
+| gh-proxy.com | 可用，1 秒内返回 | 206 可通但只有约 **30 KB/s** |
+| ghproxy.net / gh-proxy.net / ghproxy.cc / gh.ddlc.top / ghfile.geekertao.top | 部分可用 | 429 / 500 / 503 / 超时 |
+| ghps.cc | 不可用 | 不可用，**会跳到广告域名，已拉黑** |
+
+另一个关键结论：**没有任何加速站透传 `releases/latest` 的 302 跳转**，所以老方案（读跳转拿 tag）在国内必然失败。
+
+v0.3.0 的对策：
+
+1. **版本信息改走 REST API**：`直连 api.github.com → gh-proxy 代理 → 其它代理`，多级回退；
+   加速站对 API 这种小请求是能代理的，实测 1 秒拿到 tag + 资产列表。全部失败才退回页面解析。
+2. **下载改「多源 + HTTP Range 分段并发」**：8 段并行，每段从不同源取，谁快谁多干；
+   单连接 30 KB/s 叠起来约 240 KB/s，55 MB 内核从半小时降到几分钟。
+3. **启动时实测排序，不硬编码**：抓同一段 256 KB 测每个源，按耗时排序缓存 30 分钟；
+   一个源都测不通就退回直连，宁可慢也不直接报错。
+4. **进度查询全部并发**：三个仓库并行查，每个任务 45 秒上限，界面不会再卡在「检查中…」。
+
+分段下载有两个必须守住的细节，代码里都写了注释：**只接受 206**（200 说明源忽略了 Range，会从 0 发整个文件，
+按偏移写必然错位）、**短读判失败**（段没下完就断，必须换源重试）。
+
 ## Android
 
-1. 装 `app-debug.apk`（arm64，Android 8.0+）。
-2. 打开 App → **导入内核 AAR** → 选 `libgopeed-arm64-v8a.aar`。
-3. 点 **启动内核** → 状态变成"内核已启动"。
-4. 粘贴链接 → 开始下载。下完 `.apk` 会出「安装 APK」按钮，走系统安装器。
+1. 装 `kbx-downloader-android.apk`（**仅 arm64-v8a**，Android 8.0+）。32 位设备装不上。
+2. 打开即自动加载内核，无需手动导入 AAR。
+3. 粘贴链接 → 开始下载 → 下完出「安装 APK」按钮，走系统安装器。
 
-为什么内核要手动导入：Gopeed 官方不发 AAR，`.so` 有 58MB，塞进 APK 会让包体翻几倍。
-所以壳在编译期不依赖 AAR，全靠反射调 `com.gopeed.libgopeed.Libgopeed`，你导入什么版本它就加载什么版本。
+内核 `libgojni.so`（58 MB）以**未压缩**方式存进 APK，由系统直接从包内映射加载；
+`libgopeed.jar` 提供 `Libgopeed` 等类，编译期就进 dex，反射调用不再 `ClassNotFoundException`。
+这同时绕开了 Android 14+ 禁止从应用可写目录 `System.load()` 的限制。
 
 ## Linux
 
 ```bash
-chmod +x kbx-dl
-./kbx-dl
+chmod +x kbx-downloader
+./kbx-downloader
 ```
 
-首次运行会自动下载 `gopeed-web-2.0.0-linux-amd64.zip`（失败会依次尝试 ghproxy / gh-proxy / ghfast 镜像），
-解到 `engine/gopeed`，之后直接复用。界面会在浏览器打开，地址形如 `http://127.0.0.1:4xxxx/`。
-下载落在 `data/downloads/`，`engine/`、`data/`、`engine.log` 都在程序旁边，删目录即彻底卸载。
+首次运行自动拉取 Gopeed 引擎（走上面的国内适配逻辑），随后起网页 UI 并打开浏览器。
+引擎与 UI 都只绑 `127.0.0.1`，端口随机，API 走同进程反向代理注入 token。
 
 ## Windows
 
-双击 `kbx-dl.exe`。首次运行同样自动拉 `gopeed-web-2.0.0-windows-amd64.zip`。
-下载落在 `data\downloads\`；`.msi` 走 `msiexec /i`，`.exe` 直接启动安装器，`.zip` 解到 `apps\`。
+解压后双击 `kbx-downloader.exe`，逻辑同上。
 
-## 安全设计
+## 自动更新
 
-- 引擎只绑 `127.0.0.1`，端口每次随机。
-- 每次启动生成一次性 API Token（`-T`，32 位 hex）+ 随机 web 密码，两者都不落盘、不复用。
-- 外壳自己的 UI 也只听 `127.0.0.1`，API 走同进程反向代理注入 token，浏览器里看不到 token。
-- 三端数据目录彼此独立，没有任何跨端路径引用。
+每次启动先向 GitHub 问一遍所管应用有没有新版本，有就列出来并支持一键下载安装。
+清单固化在代码里，只列本平台的产物：
 
-## 启动前自动查更新（启动器模式）
+| 端 | 管理的仓库 |
+|---|---|
+| Android | `course-timetable`、`linux-box`、`screen-translate-android` |
+| Linux | `screen-translate-linux`、`neiwang-ssh`、`remote-cmd` |
+| Windows | `screen-translate-windows`、`neiwang-ssh`、`remote-cmd` |
 
-每次启动，先向 GitHub 问一遍：清单里的应用有没有新版本。有就弹窗问你要不要装，
-点「下载并安装」→ 直接拉包 → 交给系统安装器。
-
-**探测方式**：不走 `api.github.com`。匿名访问只有 60 次/小时，实测直接 403。改成：
-
-1. `GET github.com/<repo>/releases/latest`，读 302 的 `Location` 拿 tag
-2. `GET github.com/<repo>/releases/expanded_assets/<tag>`，正则抓资产链接
-
-两个请求都不消耗 API 配额，实测稳定。结果缓存 30 分钟，避免反复打 GitHub。
-
-**各端清单**（只列自己平台的，别端的包一律不出现）：
-
-| 端 | 清单 | 只认 |
-|---|---|---|
-| Android | 课程表 `course-timetable`、LinuxBox `linux-box`、识屏翻译 `screen-translate-android` | `.apk` |
-| Linux | 识屏翻译 `screen-translate-linux`、`neiwang-ssh`、`remote-cmd` | `.tar.gz` `.zip` `.deb` `.rpm` `.AppImage` |
-| Windows | 识屏翻译 `screen-translate-windows`、`neiwang-ssh`、`remote-cmd` | `.exe` `.msi` `.zip` |
-
-**实测到的真实状态**（2026-12-20）：
-
-- **课程表 v2.3.1 已发布**，资产 `kcb-2.3.1.apk` → Android 端能真的下下来并拉起安装器
-- **LinuxBox 的 release 全是 draft**（草稿），公开接口拿不到 → 显示"仓库还没有发布任何安装包"
-- **screen-translate 三端、neiwang-ssh、remote-cmd 都还没发 release** → 显示"未发布"，
-  但会回退去读最新 commit 号告诉你"有提交但没包"
-
-也就是说：链路是通的，能不能弹更新取决于仓库有没有正式发过 Release。
-
-## 下载的文件去哪
-
-统一落在 `data/downloads/`，安装接口只在 `data/` 里找，所以「下完点安装」不会找不到文件。
-
-实现上不碰引擎的全局配置——gopeed 2.0.0 一旦被 `PUT /api/v1/config` 改过下载目录，
-后续提交的任务会永远卡在 `wait`（实测）。改为反向代理在 `POST /api/v1/tasks` 的请求体里
-注入 `opts.path`，只对单个任务生效。
-
-## 引擎残留怎么办（启动前自愈）
-
-外壳被强杀（任务管理器结束、`kill -9`、wine 下杀掉外壳）时 `defer` 不会跑，
-引擎会变成孤儿继续占着 `data/`，下次启动再拉一个就成了两个进程抢同一个库。
-
-现在启动时按 `data/engine.lock`（记 pid / 端口 / token）处理上次那个：
-
-1. 用记下的端口 + token 探 `/api/v1/info` → 还活着就先尝试收掉
-2. 收掉了 → 正常起新的
-3. 收不掉（wine 这类 PID 语义不同的环境）→ **直接接管复用它**，不再起第二个
-
-关键点：**任何情况下都不允许出现两个引擎抢同一个 data 目录**。
-
-实测两条路径：
-
-```
-# Linux：能杀，走回收
-[kbx-dl] 上次的引擎还在跑（pid 24035，端口 37571），先尝试收掉
-[kbx-dl] 回收成功
-[kbx-dl] 下载引擎就绪 · 127.0.0.1:33613     ← 引擎进程数 1
-
-# wine：杀不动，走接管
-[kbx-dl] 上次的引擎还在跑（pid 120，端口 43073），先尝试收掉
-[kbx-dl] 收不掉，直接接管复用它（端口 43073）
-[kbx-dl] 界面地址 http://127.0.0.1:45971/   ← 引擎进程数仍是 1，任务照常 done
-```
-
-Windows 上杀进程用 `taskkill /F /PID`，不用 `os.FindProcess(pid).Kill()`——
-wine 里的 Windows PID 和宿主 Linux PID 不是一套编号，按 Linux pid 杀会打到无关进程。
-
-## 三端怎么跑
-
-| 端 | 怎么跑 | 本机验证状态 |
-|---|---|---|
-| Linux | `./kbx-dl` | ✅ 完整跑过：拉引擎 → 起 UI → 探测更新 → 下载 53MB 资产 → 走安装 |
-| Windows | 双击 `kbx-dl.exe` | ✅ 在 wine 10 下实测：引擎自举 → 下载 53.4MB → 解压安装 → 跨端拒绝都通过 |
-| Android | 装 APK → 导入 AAR → 启动内核 | ⚠️ 编译通过 + JVM 单测真连 GitHub 验证更新链路（4 个用例全过），本机无 KVM 跑不了模拟器 |
+查不到正式 release（只有 draft 或只有 commit）会如实显示「仓库还没发布安装包」，不再伪装成网络错误。
 
 ## 许可
 
-外壳代码跟随内核的 GPLv3 开源。内核二进制来自 GopeedLab/gopeed v2.0.0 官方 release，未修改。
+外壳 MIT；内置/拉取的 Gopeed 引擎为 GPLv3，随其自身许可分发。
