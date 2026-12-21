@@ -30,34 +30,52 @@ object GithubProbe {
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    fun get(url: String): String? = try {
+    /** 取页面正文；网络失败直接抛，别把「连不上」伪装成「没有」 */
+    fun get(url: String): String {
         val req = Request.Builder().url(url).header("User-Agent", UA).build()
-        plain.newCall(req).execute().use { r -> if (!r.isSuccessful) null else r.body?.string() }
-    } catch (t: Throwable) {
-        null
+        val r = try {
+            plain.newCall(req).execute()
+        } catch (t: Throwable) {
+            throw IllegalStateException("连不上 GitHub：${t.message ?: t.javaClass.simpleName}", t)
+        }
+        r.use {
+            if (!it.isSuccessful) throw IllegalStateException("GitHub 返回 HTTP ${it.code}")
+            return it.body?.string() ?: ""
+        }
     }
 
-    /** 返回 tag；仓库没正式发布过 release 则返回 null */
-    fun latestTag(repo: String): String? = try {
+    /**
+     * 返回 tag；仓库真的没发布过 release 才返回 null。
+     * 连不上、证书错、被限流都抛异常，让 UI 显示「检查失败」而不是「没发版」。
+     */
+    fun latestTag(repo: String): String? {
         val req = Request.Builder()
             .url("https://github.com/$repo/releases/latest")
             .header("User-Agent", UA)
             .build()
-        plain.newCall(req).execute().use { r ->
-            val loc = r.header("Location") ?: return null
-            if (!loc.contains("/releases/tag/")) return null
-            val raw = loc.substringAfter("/releases/tag/").substringBefore("?").substringBefore("#")
-            runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw).ifBlank { null }
+        val r = try {
+            plain.newCall(req).execute()
+        } catch (t: Throwable) {
+            throw IllegalStateException("连不上 GitHub：${t.message ?: t.javaClass.simpleName}", t)
         }
-    } catch (t: Throwable) {
-        null
+        r.use {
+            if (it.code >= 400) throw IllegalStateException("GitHub 返回 HTTP ${it.code}")
+            val loc = it.header("Location")
+                ?: throw IllegalStateException("GitHub 返回 ${it.code}，没有跳转到 release 页")
+            if (!loc.contains("/releases/tag/")) return null   // 跳去 /releases = 确实没发版
+            val raw = loc.substringAfter("/releases/tag/").substringBefore("?").substringBefore("#")
+            return runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw).ifBlank { null }
+        }
     }
 
-    // 结尾那个引号不能省：匹配 href="…releases/download/…"
     private val hrefRe = Regex("""href="(/[^"]+/releases/download/[^"]+)"""")
 
     fun assets(repo: String, tag: String): List<Pair<String, String>> {
-        val page = get("https://github.com/$repo/releases/expanded_assets/$tag") ?: return emptyList()
+        val page = try {
+            get("https://github.com/$repo/releases/expanded_assets/$tag")
+        } catch (t: Throwable) {
+            throw IllegalStateException("读不到 $tag 的资产列表：${t.message}", t)
+        }
         val seen = HashSet<String>()
         val out = ArrayList<Pair<String, String>>()
         for (m in hrefRe.findAll(page)) {
