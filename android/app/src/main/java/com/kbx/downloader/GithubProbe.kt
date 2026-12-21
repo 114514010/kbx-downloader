@@ -19,7 +19,7 @@ object GithubProbe {
 
     private const val CACHE_MS = 30 * 60 * 1000L
 
-    data class Release(val tag: String, val assets: List<Pair<String, String>>)
+    data class Release(val tag: String, val assets: List<Pair<String, String>>, val prerelease: Boolean = false)
 
     /** 单次探测的客户端：6 秒必返，避免任何一个源拖住整条链路 */
     private val quick = Net.client.newBuilder()
@@ -35,7 +35,8 @@ object GithubProbe {
 
     // 国内优先 gh-proxy：实测它代理 API 1 秒内返回，而直连 api.github.com 是 403
     private fun apiUrls(repo: String): List<String> {
-        val api = "https://api.github.com/repos/$repo/releases/latest"
+        // 用列表而不是 /latest：/latest 会跳过 prerelease，列表还能如实反映「有没有发布过」
+        val api = "https://api.github.com/repos/$repo/releases?per_page=5"
         val list = ArrayList<String>()
         goodPrefix?.let { if (it.isNotEmpty()) list += it + api }
         list += "https://gh-proxy.com/$api"
@@ -68,25 +69,30 @@ object GithubProbe {
                         r.isSuccessful -> {
                             val body = r.body?.string().orEmpty()
                             if (body.isBlank()) throw IllegalStateException("空响应")
-                            val o = JSONObject(body)
-                            val tag = o.optString("tag_name")
-                            if (tag.isBlank()) return null
-                            val list = ArrayList<Pair<String, String>>()
-                            o.optJSONArray("assets")?.let { arr ->
-                                for (i in 0 until arr.length()) {
-                                    val a = arr.optJSONObject(i) ?: continue
-                                    val name = a.optString("name")
-                                    val url = a.optString("browser_download_url")
-                                    if (name.isNotEmpty() && url.isNotEmpty()) list += name to url
+                            val arr = org.json.JSONArray(body)
+                            for (i in 0 until arr.length()) {
+                                val o = arr.optJSONObject(i) ?: continue
+                                if (o.optBoolean("draft")) continue      // 草稿对匿名不可见，跳过
+                                val tag = o.optString("tag_name")
+                                if (tag.isBlank()) continue
+                                val list = ArrayList<Pair<String, String>>()
+                                o.optJSONArray("assets")?.let { asr ->
+                                    for (k in 0 until asr.length()) {
+                                        val a = asr.optJSONObject(k) ?: continue
+                                        val name = a.optString("name")
+                                        val url = a.optString("browser_download_url")
+                                        if (name.isNotEmpty() && url.isNotEmpty()) list += name to url
+                                    }
                                 }
+                                goodPrefix = when {
+                                    u.startsWith("https://gh-proxy.com/") -> "https://gh-proxy.com/"
+                                    u.startsWith("https://ghproxy.net/") -> "https://ghproxy.net/"
+                                    u.startsWith("https://gh-proxy.net/") -> "https://gh-proxy.net/"
+                                    else -> ""
+                                }
+                                return Release(tag, list, o.optBoolean("prerelease"))
                             }
-                            goodPrefix = when {
-                                u.startsWith("https://gh-proxy.com/") -> "https://gh-proxy.com/"
-                                u.startsWith("https://ghproxy.net/") -> "https://ghproxy.net/"
-                                u.startsWith("https://gh-proxy.net/") -> "https://gh-proxy.net/"
-                                else -> ""
-                            }
-                            return Release(tag, list)
+                            return null      // 列表为空 = 确实没有发布过任何版本
                         }
                         else -> lastErr = IllegalStateException("HTTP ${r.code}")
                     }

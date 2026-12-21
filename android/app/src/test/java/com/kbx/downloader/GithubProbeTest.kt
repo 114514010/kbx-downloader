@@ -98,4 +98,41 @@ class GithubProbeTest {
         assertEquals("app.apk", pick?.first)
         assertNull(Apps.pickApk(listOf("a.exe" to "u", "b.deb" to "u")))
     }
+
+    @Test
+    fun `跨平台资产不会互相串`() {
+        val assets = listOf(
+            "LinuxBox-0.31-procfs-arm64.apk" to "u1",
+            "app-linux-amd64.tar.gz" to "u2",
+            "app-windows-x64.zip" to "u3",
+        )
+        val android = Apps.list.first { it.id == "linux-box" }
+        val linux = Apps.list.first { it.id == "screen-translate-linux" }
+        val win = Apps.list.first { it.id == "screen-translate-windows" }
+        assertEquals("LinuxBox-0.31-procfs-arm64.apk", Apps.pickAsset(android, assets)?.first)
+        assertEquals("app-linux-amd64.tar.gz", Apps.pickAsset(linux, assets)?.first)
+        assertEquals("app-windows-x64.zip", Apps.pickAsset(win, assets)?.first)
+    }
+
+    @Test
+    fun `Linux 和 Windows 只下载不安装`() {
+        val assets = listOf("tool-linux-amd64.tar.gz" to "u")
+        val linux = Apps.list.first { it.id == "screen-translate-linux" }
+        val u = Apps.decide(linux, "", "v1.0.0", assets)
+        assertEquals("update", u.state)
+        assertTrue("非 Android 标注为可下载", u.message.contains("可下载"))
+        assertEquals(false, u.installable)
+        assertTrue("文案里要有平台", u.message.contains("可下载"))
+        assertEquals(Apps.Platform.LINUX, u.platform)
+
+        val android = Apps.list.first { it.id == "course-timetable" }
+        assertTrue(Apps.decide(android, "", "v1.0.0", listOf("a.apk" to "u")).installable)
+    }
+
+    @Test
+    fun `x86_64 优先于 arm`() {
+        val assets = listOf("tool-linux-arm64.tar.gz" to "a", "tool-linux-amd64.tar.gz" to "b")
+        val e = Apps.list.first { it.id == "remote-cmd-linux" }
+        assertEquals("tool-linux-amd64.tar.gz", Apps.pickAsset(e, assets)?.first)
+    }
 }

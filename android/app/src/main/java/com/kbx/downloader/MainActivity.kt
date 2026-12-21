@@ -11,6 +11,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -229,11 +230,16 @@ class MainActivity : ComponentActivity() {
                 }
             }
             r.onSuccess { f ->
-                status = "已下载 ${f.name}（${humanSize(f.length())}）"
                 runCatching { Exports.export(this@MainActivity, f) }
-                openInstaller(f)
+                status = if (u.installable) {
+                    "已下载 ${f.name}（${humanSize(f.length())}）"
+                } else {
+                    "已下载 ${u.platform.label} 版 ${f.name}（${humanSize(f.length())}）· 存到 ${Exports.publicHint()}"
+                }
+                // 只有 Android 产物才调安装器；Linux/Windows 的包在这台设备上只做下载
+                if (u.installable) openInstaller(f)
                 checkUpdates(showDialog = false)
-            }.onFailure { status = "更新失败：${it.message}" }
+            }.onFailure { status = "下载失败：${it.message}" }
         }
     }
 
@@ -318,17 +324,24 @@ private fun Home(
     if (askUpdate && pending.isNotEmpty()) {
         AlertDialog(
             onDismissRequest = onDismissUpdate,
-            title = { Text("发现应用更新") },
+            title = { Text("发现可更新的应用") },
             text = {
                 Column {
                     pending.forEach { u ->
-                        Text("${u.name}：${u.current.ifEmpty { "未安装" }} → ${u.latest}", fontSize = 13.sp)
+                        Text(
+                            "${u.name}〔${u.platform.label}〕：${u.current.ifEmpty { "未安装" }} → ${u.latest}",
+                            fontSize = 13.sp
+                        )
                     }
                     Spacer(Modifier.height(8.dp))
-                    Text("要不要现在下载并安装？", fontSize = 13.sp)
+                    Text("Android 的包会直接装；Linux / Windows 的包只下载，保存到「下载/整合下载器」。", fontSize = 12.sp)
                 }
             },
-            confirmButton = { TextButton(onClick = { onInstallUpdate(pending.first()) }) { Text("下载并安装") } },
+            confirmButton = {
+                TextButton(onClick = { onInstallUpdate(pending.first()) }) {
+                    Text(if (pending.first().installable) "下载并安装" else "下载")
+                }
+            },
             dismissButton = { TextButton(onClick = onDismissUpdate) { Text("稍后") } },
         )
     }
@@ -355,100 +368,123 @@ private fun Home(
         )
     }
 
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-        Text("整合下载器", fontSize = 22.sp, fontWeight = FontWeight.Bold)
-        Text("内核 Gopeed（GPLv3）已内置 · 启动前查 GitHub 应用更新", fontSize = 12.sp)
-        Spacer(Modifier.height(10.dp))
+    LazyColumn(
+        modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
+        contentPadding = PaddingValues(top = 16.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        item {
+            Column {
+                Text("整合下载器", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                Text("内核 Gopeed（GPLv3）已内置 · 启动前查 GitHub 应用更新", fontSize = 12.sp)
+            }
+        }
 
-        Card {
-            Column(Modifier.padding(12.dp)) {
-                Text(status, fontSize = 13.sp)
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = onStartEngine) { Text("重新启动内核") }
-                    OutlinedButton(onClick = onDiagnose, enabled = !diagRunning) {
-                        Text(if (diagRunning) "诊断中…" else "网络诊断")
+        item {
+            Card {
+                Column(Modifier.padding(12.dp)) {
+                    Text(status, fontSize = 13.sp)
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = onStartEngine) { Text("重新启动内核") }
+                        OutlinedButton(onClick = onDiagnose, enabled = !diagRunning) {
+                            Text(if (diagRunning) "诊断中…" else "网络诊断")
+                        }
                     }
                 }
             }
         }
 
-        Spacer(Modifier.height(12.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("我的应用", fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.width(8.dp))
-            Text(
-                if (checking) "检查中…" else if (pending.isEmpty()) "已检查" else "${pending.size} 个可更新",
-                fontSize = 12.sp,
-            )
-            Spacer(Modifier.width(8.dp))
-            TextButton(onClick = onRecheck, enabled = !checking) { Text("重新检查", fontSize = 12.sp) }
-        }
-        updates.forEach { u ->
-            Card(Modifier.fillMaxWidth().padding(top = 6.dp)) {
-                Row(Modifier.padding(11.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(u.name, fontWeight = FontWeight.Medium, fontSize = 14.sp)
-                        Text(
-                            u.message, fontSize = 11.5.sp, maxLines = 3, overflow = TextOverflow.Ellipsis,
-                            color = if (u.state == "error") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                    if (u.state == "update") {
-                        Button(onClick = { onInstallUpdate(u) }) { Text("更新", fontSize = 13.sp) }
-                    }
+        item {
+            Column {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("我的应用", fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        if (checking) "检查中…" else if (pending.isEmpty()) "已检查" else "${pending.size} 个可更新",
+                        fontSize = 12.sp,
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    TextButton(onClick = onRecheck, enabled = !checking) { Text("重新检查", fontSize = 12.sp) }
                 }
-            }
-        }
-
-        Spacer(Modifier.height(12.dp))
-        OutlinedTextField(
-            value = url,
-            onValueChange = { url = it },
-            label = { Text("下载链接（http/https/ftp/磁力）") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Spacer(Modifier.height(8.dp))
-        Button(
-            onClick = { onAdd(url); url = "" },
-            enabled = url.isNotBlank(),
-            modifier = Modifier.fillMaxWidth(),
-        ) { Text("开始下载") }
-
-        Spacer(Modifier.height(10.dp))
-        Text("下载完成后自动存到：${Exports.publicHint()}", fontSize = 11.5.sp)
-
-        Spacer(Modifier.height(12.dp))
-        HorizontalDivider()
-        Text("下载任务（${tasks.size}）", fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 8.dp))
-
-        LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(top = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            items(tasks, key = { it.id }) { t ->
-                TaskRow(
-                    t = t,
-                    onInstallApk = onInstallApk,
-                    onOpen = {
-                        val f = File(Engine.downloadDir(ctx), t.name)
-                        if (!f.exists()) {
-                            Toast.makeText(ctx, "文件不在下载目录里", Toast.LENGTH_SHORT).show()
-                        } else {
-                            runCatching {
-                                Exports.openUri(ctx, Exports.shareUri(ctx, f), Exports.mimeOf(t.name))
-                            }.onFailure {
-                                Toast.makeText(ctx, "没有应用能打开 ${t.name}", Toast.LENGTH_LONG).show()
+                updates.forEach { u ->
+                    Card(Modifier.fillMaxWidth().padding(top = 6.dp)) {
+                        Row(Modifier.padding(11.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(u.name, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        u.platform.label, fontSize = 10.sp,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                Text(
+                                    u.message, fontSize = 11.5.sp, maxLines = 3, overflow = TextOverflow.Ellipsis,
+                                    color = if (u.state == "error") MaterialTheme.colorScheme.error
+                                    else MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            if (u.state == "update") {
+                                Button(onClick = { onInstallUpdate(u) }) {
+                                    Text(if (u.installable) "更新" else "下载", fontSize = 13.sp)
+                                }
                             }
                         }
-                    },
-                    onSaveAs = {
-                        saveAsName = t.name
-                        saveAs.launch(t.name)
-                    },
-                )
+                    }
+                }
             }
+        }
+
+        item {
+            Column {
+                OutlinedTextField(
+                    value = url,
+                    onValueChange = { url = it },
+                    label = { Text("下载链接（http/https/ftp/磁力）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = { onAdd(url); url = "" },
+                    enabled = url.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("开始下载") }
+                Spacer(Modifier.height(8.dp))
+                Text("下载完成后自动存到：${Exports.publicHint()}", fontSize = 11.5.sp)
+            }
+        }
+
+        item {
+            HorizontalDivider()
+            Text(
+                "下载任务（${tasks.size}）", fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(top = 8.dp)
+            )
+        }
+
+        items(tasks, key = { it.id }) { t ->
+            TaskRow(
+                t = t,
+                onInstallApk = onInstallApk,
+                onOpen = {
+                    val f = File(Engine.downloadDir(ctx), t.name)
+                    if (!f.exists()) {
+                        Toast.makeText(ctx, "文件不在下载目录里", Toast.LENGTH_SHORT).show()
+                    } else {
+                        runCatching {
+                            Exports.openUri(ctx, Exports.shareUri(ctx, f), Exports.mimeOf(t.name))
+                        }.onFailure {
+                            Toast.makeText(ctx, "没有应用能打开 ${t.name}", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                },
+                onSaveAs = {
+                    saveAsName = t.name
+                    saveAs.launch(t.name)
+                },
+            )
         }
     }
 }
@@ -487,11 +523,15 @@ private fun TaskRow(
                 Spacer(Modifier.height(4.dp))
                 Text("保存位置：${Exports.publicHint()}", fontSize = 11.5.sp)
                 Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = onOpen) { Text("打开", fontSize = 13.sp) }
-                    OutlinedButton(onClick = onSaveAs) { Text("另存为", fontSize = 13.sp) }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = onOpen, modifier = Modifier.weight(1f)) { Text("打开", fontSize = 13.sp) }
+                    OutlinedButton(onClick = onSaveAs, modifier = Modifier.weight(1f)) {
+                        Text("另存为", fontSize = 13.sp)
+                    }
                     if (t.name.endsWith(".apk", ignoreCase = true)) {
-                        OutlinedButton(onClick = { onInstallApk(t) }) { Text("安装", fontSize = 13.sp) }
+                        OutlinedButton(onClick = { onInstallApk(t) }, modifier = Modifier.weight(1f)) {
+                            Text("安装", fontSize = 13.sp)
+                        }
                     }
                 }
             }

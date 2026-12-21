@@ -11,8 +11,8 @@ android {
         applicationId = "com.kbx.downloader"
         minSdk = 26
         targetSdk = 34
-        versionCode = 4
-        versionName = "0.3.1"
+        versionCode = 6
+        versionName = "0.3.3"
 
         // 内核是 arm64 单架构，别让 x86 设备装上去再崩
         ndk { abiFilters += listOf("arm64-v8a") }
